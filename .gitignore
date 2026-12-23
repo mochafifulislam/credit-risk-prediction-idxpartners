@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local/private data
+data/*.csv
+data/*.xlsx
+data/*.parquet
+!data/README.md
+
+# Generated model and output artifacts
+models/
+outputs/*
+!outputs/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
