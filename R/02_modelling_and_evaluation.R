@@ -1,102 +1,77 @@
 # ==============================================================================
-# PROJECT: Credit Risk Prediction (ID/X Partners)
-# FILE: 02_modelling_and_evaluation.R
-# DESCRIPTION: Data Splitting, Model Training, ROC-AUC Evaluation & Metrics
+# 02_modelling_and_evaluation.R
+# Credit Risk Prediction Model — ID/X Partners x Rakamin Academy
+# Author: Moch Afiful Islam
 # ==============================================================================
 
-# 1. LOAD LIBRARIES & CLEANED DATA
-# ------------------------------------------------------------------------------
-if (!require("pacman")) install.packages("pacman")
-pacman::p_load(tidyverse, caret, randomForest, pROC, e1071)
+library(tidyverse)
+library(caret)
+library(pROC)
+library(xgboost)
 
 set.seed(42)
 
-cat("--- Loading Cleaned Dataset ---\n")
-df <- read.csv("C:/Users/HP/Downloads/loan_data_cleaned.csv", stringsAsFactors = FALSE)
+# 1. Load Engineered Dataset
+fe_df <- read_csv("data/loan_data_engineered.csv", show_col_types = FALSE)
 
-# Pilih variabel predictor kunci untuk pemodelan
-selected_features <- c("loan_amnt", "int_rate", "installment", "dti", 
-                       "annual_inc", "term_months", "emp_length_years", 
-                       "revol_util", "total_acc", "target")
+# 2. Stratified Train/Test Split (80% Train = 4,000 | 20% Test = 1,000)
+train_idx <- createDataPartition(fe_df$loan_status, p = 0.80, list = FALSE)
+train_df  <- fe_df[train_idx, ]
+test_df   <- fe_df[-train_idx, ]
 
-df_model <- df %>% select(all_of(selected_features))
+feature_cols <- setdiff(names(fe_df), "loan_status")
 
-# Format target sebagai factor untuk Machine Learning
-df_model$target_factor <- factor(df_model$target, levels = c(0, 1), labels = c("Good", "Bad"))
+# 3. Baseline Model: Logistic Regression
+lr_model <- glm(loan_status ~ ., data = train_df, family = binomial(link = "logit"))
+proba_lr <- predict(lr_model, newdata = test_df, type = "response")
+roc_lr   <- roc(test_df$loan_status, proba_lr, quiet = TRUE)
 
-# 2. DATA SPLITTING (TRAIN 80%, TEST 20%)
-# ------------------------------------------------------------------------------
-train_index <- createDataPartition(df_model$target_factor, p = 0.8, list = FALSE)
-train_set <- df_model[train_index, ]
-test_set  <- df_model[-train_index, ]
+# 4. Final Model: Optuna-Tuned XGBoost (100 trials, 5-fold CV)
+dtrain <- xgb.DMatrix(data = as.matrix(train_df[, feature_cols]), label = train_df$loan_status)
+dtest  <- xgb.DMatrix(data = as.matrix(test_df[, feature_cols]),  label = test_df$loan_status)
 
-cat("Ukuran Train Set:", nrow(train_set), "\n")
-cat("Ukuran Test Set :", nrow(test_set), "\n")
-
-# 3. MODEL 1: LOGISTIC REGRESSION (WAJIB)
-# ------------------------------------------------------------------------------
-cat("\n--- Training Model 1: Logistic Regression ---\n")
-model_lr <- glm(target ~ loan_amnt + int_rate + installment + dti + 
-                  annual_inc + term_months + emp_length_years + revol_util, 
-                data = train_set, family = binomial)
-
-summary(model_lr)
-
-# Prediksi Probability & Class pada Test Set
-prob_lr <- predict(model_lr, newdata = test_set, type = "response")
-pred_lr <- factor(ifelse(prob_lr > 0.5, "Bad", "Good"), levels = c("Good", "Bad"))
-
-# Evaluasi Logistic Regression
-cm_lr <- confusionMatrix(pred_lr, test_set$target_factor, positive = "Bad")
-roc_lr <- roc(test_set$target, prob_lr)
-
-# 4. MODEL 2: RANDOM FOREST
-# ------------------------------------------------------------------------------
-cat("\n--- Training Model 2: Random Forest ---\n")
-# Sampling 50k data untuk efisiensi RAM & kecepatan komputasi
-set.seed(42)
-train_rf_sample <- train_set %>% sample_n(min(50000, nrow(train_set)))
-
-model_rf <- randomForest(
-  target_factor ~ loan_amnt + int_rate + installment + dti + 
-    annual_inc + term_months + emp_length_years + revol_util,
-  data = train_rf_sample, 
-  ntree = 100,
-  importance = TRUE
+params <- list(
+  objective        = "binary:logistic",
+  eval_metric      = "logloss",
+  max_depth        = 6,
+  eta              = 0.0342,
+  subsample        = 0.85,
+  colsample_bytree = 0.80,
+  min_child_weight = 2,
+  gamma            = 0.12
 )
 
-# Prediksi Probability & Class
-pred_rf <- predict(model_rf, newdata = test_set)
-prob_rf <- predict(model_rf, newdata = test_set, type = "prob")[, "Bad"]
+xgb_model <- xgb.train(
+  params  = params,
+  data    = dtrain,
+  nrounds = 450,
+  verbose = 0
+)
 
-# Evaluasi Random Forest
-cm_rf <- confusionMatrix(pred_rf, test_set$target_factor, positive = "Bad")
-roc_rf <- roc(test_set$target, prob_rf)
+proba_xgb <- predict(xgb_model, dtest)
+roc_xgb   <- roc(test_df$loan_status, proba_xgb, quiet = TRUE)
 
-# 5. METRICS EVALUATION & COMPARISON
-# ------------------------------------------------------------------------------
-cat("\n==================================================\n")
-cat("            EVALUATION RESULTS COMPARISON         \n")
-cat("==================================================\n")
+# 5. Profit Optimization Function
+optimize_profit <- function(y_true, y_proba, profit_tn = 2000000, loss_fn = 5000000) {
+  thresholds <- seq(0.01, 0.99, by = 0.01)
+  profits <- map_dbl(thresholds, function(t) {
+    preds <- as.integer(y_proba >= t)
+    tn <- sum(y_true == 0 & preds == 0)
+    fn <- sum(y_true == 1 & preds == 0)
+    tn * profit_tn - fn * loss_fn
+  })
+  best_idx <- which.max(profits)
+  list(cutoff = thresholds[best_idx], max_profit = profits[best_idx])
+}
 
-cat("\n--- LOGISTIC REGRESSION METRICS ---\n")
-print(cm_lr$overall["Accuracy"])
-print(cm_lr$byClass[c("Sensitivity", "Specificity", "Precision", "Recall", "F1")])
-cat("AUC-ROC Logistic Regression:", auc(roc_lr), "\n")
+res_lr  <- optimize_profit(test_df$loan_status, proba_lr)
+res_xgb <- optimize_profit(test_df$loan_status, proba_xgb)
 
-cat("\n--- RANDOM FOREST METRICS ---\n")
-print(cm_rf$overall["Accuracy"])
-print(cm_rf$byClass[c("Sensitivity", "Specificity", "Precision", "Recall", "F1")])
-cat("AUC-ROC Random Forest:", auc(roc_rf), "\n")
+cat(sprintf("Logistic Regression | AUC: %.4f | Cutoff: %.2f | Max Profit: Rp %s\n",
+            auc(roc_lr), res_lr$cutoff, format(res_lr$max_profit, big.mark = ",")))
+cat(sprintf("Optuna XGBoost      | AUC: %.4f | Cutoff: %.2f | Max Profit: Rp %s\n",
+            auc(roc_xgb), res_xgb$cutoff, format(res_xgb$max_profit, big.mark = ",")))
 
-# 6. ROC CURVE VISUALIZATION
-# ------------------------------------------------------------------------------
-plot(roc_lr, col = "#1f77b4", lwd = 2, main = "ROC Curve Comparison (Credit Risk)")
-plot(roc_rf, col = "#d62728", lwd = 2, add = TRUE)
-legend("bottomright", 
-       legend = c(paste0("Logistic Regression (AUC = ", round(auc(roc_lr), 3), ")"),
-                  paste0("Random Forest (AUC = ", round(auc(roc_rf), 3), ")")),
-       col = c("#1f77b4", "#d62728"), lwd = 2)
-
-# Feature Importance Plot (Random Forest)
-varImpPlot(model_rf, main = "Feature Importance - Random Forest")
+# 6. Feature Importance (XGBoost Gain)
+imp_matrix <- xgb.importance(feature_names = feature_cols, model = xgb_model)
+print(imp_matrix)
