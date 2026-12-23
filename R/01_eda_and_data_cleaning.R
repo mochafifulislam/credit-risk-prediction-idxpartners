@@ -1,103 +1,73 @@
 # ==============================================================================
-# PROJECT: Credit Risk Prediction (ID/X Partners)
-# FILE: 01_eda_and_data_cleaning.R
-# DESCRIPTION: Data Understanding, Cleaning, Feature Engineering & EDA
+# 01_eda_and_data_cleaning.R
+# Credit Risk Prediction Model — ID/X Partners x Rakamin Academy
+# Author: Moch Afiful Islam
 # ==============================================================================
 
-# 1. LOAD LIBRARIES & SETUP
-# ------------------------------------------------------------------------------
-if (!require("pacman")) install.packages("pacman")
-pacman::p_load(tidyverse, corrplot, gridExtra, scales)
+library(tidyverse)
 
-set.seed(42)
+# 1. Load Data
+# Sesuaikan path dataset lokal Anda
+data_path <- "data/loan_data.csv"
+raw_df <- read_csv(data_path, show_col_types = FALSE)
 
-# 2. DATA UNDERSTANDING & LOADING
-# ------------------------------------------------------------------------------
-cat("--- Loading Raw Dataset ---\n")
-df_raw <- read.csv("C:/Users/HP/Downloads/loan_data_2007_2014.csv", stringsAsFactors = FALSE)
+# 2. Data Validation
+cat("Dimensi dataset:", nrow(raw_df), "baris x", ncol(raw_df), "kolom\n")
+cat("Total missing values:", sum(is.na(raw_df)), "\n")
 
-# Eksplorasi Struktur Dataset
-cat("Dimensi dataset awal:", dim(df_raw), "\n")
-glimpse(df_raw)
-
-# 3. CREATING TARGET VARIABLE (DOMAIN KNOWLEDGE)
-# ------------------------------------------------------------------------------
-# Mendefinisikan Bad Loan (1) vs Good Loan (0) berdasarkan loan_status
-bad_status <- c("Charged Off", "Default", 
-                "Does not meet the credit policy. Status:Charged Off")
-
-df_filtered <- df_raw %>%
-  filter(loan_status %in% c("Fully Paid", "Charged Off", "Default", 
-                            "Does not meet the credit policy. Status:Fully Paid",
-                            "Does not meet the credit policy. Status:Charged Off")) %>%
+# Pastikan tidak ada missing values dan tipe numerik konsisten
+clean_df <- raw_df %>%
   mutate(
-    target = if_else(loan_status %in% bad_status, 1, 0)
+    across(c(annual_inc, loan_amnt, int_rate, dti, emp_length, revol_util), as.numeric),
+    loan_status = as.integer(loan_status)
   )
 
-cat("Distribusi Target Variable:\n")
-print(table(df_filtered$target))
-print(prop.table(table(df_filtered$target)) * 100)
-
-# 4. DATA CLEANING & PREPROCESSING
-# ------------------------------------------------------------------------------
-# A. Hapus kolom dengan missing value > 40%
-missing_ratio <- colMeans(is.na(df_filtered))
-cols_to_keep <- names(missing_ratio[missing_ratio < 0.4])
-
-df_clean <- df_filtered %>% select(all_of(cols_to_keep))
-
-# B. Hapus kolom ID, teks bebas, atau data tanggal yang tidak relevan
-cols_to_drop <- c("X", "id", "member_id", "url", "title", "emp_title", 
-                  "zip_code", "issue_d", "earliest_cr_line", "last_pymnt_d", 
-                  "next_pymnt_d", "last_credit_pull_d", "loan_status")
-df_clean <- df_clean %>% select(-any_of(cols_to_drop))
-
-# C. Feature Engineering (Parsing Teks ke Numerik)
-df_clean <- df_clean %>%
+# 3. Domain-Specific Feature Engineering (5 Engineered Features)
+fe_df <- clean_df %>%
   mutate(
-    term_months = as.numeric(str_extract(term, "\\d+")),
-    emp_length_years = parse_number(emp_length),
-    emp_length_years = ifelse(is.na(emp_length_years), 0, emp_length_years)
+    annual_inc_safe = pmax(annual_inc, 1),
+    income_monthly  = annual_inc_safe / 12,
+    debt_monthly    = pmax(income_monthly * (dti / 100), 1),
+    lti             = loan_amnt / annual_inc_safe,
+    dscr            = income_monthly / debt_monthly,
+    interest_burden = (loan_amnt * int_rate) / annual_inc_safe,
+    risk_compound   = 1.5 * lti + (dti / 20) * (revol_util / 50),
+    high_risk_flag  = if_else(dti > 35 & revol_util > 75 & lti > 0.3, 1L, 0L)
   ) %>%
-  select(-term, -emp_length)
+  select(
+    annual_inc, loan_amnt, int_rate, dti, emp_length, revol_util,
+    lti, dscr, interest_burden, risk_compound, high_risk_flag,
+    loan_status
+  )
 
-# D. Imputasi Missing Values (Median untuk numerik, Mode/Unknown untuk karakter)
-df_clean <- df_clean %>%
-  mutate(across(where(is.numeric), ~ifelse(is.na(.), median(., na.rm = TRUE), .))) %>%
-  mutate(across(where(is.character), ~ifelse(is.na(.), "Unknown", .)))
+# 4. Target Distribution (80% Good Loan / 20% Bad Loan)
+target_dist <- fe_df %>%
+  count(loan_status) %>%
+  mutate(pct = round(n / sum(n) * 100, 2))
+print(target_dist)
 
-# 5. EXPLORATORY DATA ANALYSIS (EDA) & VISUALIZATION
-# ------------------------------------------------------------------------------
-# Plot 1: Distribusi Target (Good vs Bad)
-p1 <- ggplot(df_clean, aes(x = as.factor(target), fill = as.factor(target))) +
-  geom_bar() +
-  scale_fill_manual(values = c("#1f77b4", "#d62728"), labels = c("Good (0)", "Bad (1)")) +
-  scale_y_continuous(labels = comma) +
-  labs(title = "Distribusi Class Target Credit Risk", x = "Status Credit Risk", y = "Jumlah Peminjam") +
-  theme_minimal() +
-  theme(legend.position = "none")
+# 5. Feature-Target Correlation
+cor_df <- fe_df %>%
+  summarise(across(-loan_status, ~ cor(.x, loan_status, use = "complete.obs"))) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "correlation") %>%
+  arrange(desc(abs(correlation)))
 
-# Plot 2: Interest Rate vs Credit Risk
-p2 <- ggplot(df_clean, aes(x = as.factor(target), y = int_rate, fill = as.factor(target))) +
-  geom_boxplot(alpha = 0.7) +
-  scale_fill_manual(values = c("#1f77b4", "#d62728")) +
-  labs(title = "Suku Bunga Berdasarkan Risiko Kredit", x = "Status (0: Good, 1: Bad)", y = "Interest Rate (%)") +
-  theme_minimal() +
-  theme(legend.position = "none")
+print(cor_df)
 
-# Tampilkan Plot Utama Side-by-Side
-grid.arrange(p1, p2, ncol = 2)
+# Save plot distribusi target & korelasi
+p_target <- ggplot(fe_df, aes(x = factor(loan_status, labels = c("Good Loan", "Bad Loan")))) +
+  geom_bar(aes(fill = factor(loan_status)), show.legend = FALSE) +
+  labs(title = "Distribusi Target Kredit (N = 5,000)", x = "Status Kredit", y = "Jumlah Nasabah") +
+  theme_minimal()
+ggsave("target_distribution.png", p_target, width = 6, height = 4, dpi = 150)
 
-# Plot 3: Matriks Korelasi Fitur Numerik
-num_vars <- df_clean %>% 
-  select(loan_amnt, int_rate, installment, dti, annual_inc, total_acc, target)
+p_cor <- ggplot(cor_df, aes(x = reorder(feature, correlation), y = correlation)) +
+  geom_col(fill = "#1f77b4") +
+  coord_flip() +
+  labs(title = "Feature-Target Correlation", x = "Feature", y = "Correlation with Target") +
+  theme_minimal()
+ggsave("feature_target_correlation.png", p_cor, width = 7, height = 5, dpi = 150)
 
-cor_matrix <- cor(num_vars, use = "complete.obs")
-corrplot(cor_matrix, method = "color", type = "upper", 
-         addCoef.col = "black", number.cex = 0.7, 
-         title = "Correlation Matrix", mar = c(0,0,1,0))
-
-# 6. SAVE CLEANED DATASET
-# ------------------------------------------------------------------------------
-write.csv(df_clean, "loan_data_cleaned.csv", row.names = FALSE)
-cat("\n--- Data Cleaning Selesai! Data disimpan ke 'loan_data_cleaned.csv' ---\n")
+# 6. Export Cleaned & Engineered Dataset
+write_csv(fe_df, "data/loan_data_engineered.csv")
+cat("Selesai! Dataset tersimpan di data/loan_data_engineered.csv\n")
